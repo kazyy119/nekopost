@@ -289,7 +289,10 @@ function avatarHtml(name, photoURL) {
 function postCardHtml(post) {
   const mine = currentUser && post.authorId === currentUser.uid;
   const scoreBadge = typeof post.catScore === "number"
-    ? `<span class="badge">猫判定OK ${Math.round(post.catScore * 100)}%</span>` : "";
+    ? (post.catScore >= 0.05
+        ? `<span class="badge">猫判定OK ${Math.round(post.catScore * 100)}%</span>`
+        : `<span class="badge sample">自己申告🐱</span>`)
+    : "";
   const sampleBadge = post.sample ? `<span class="badge sample">サンプル</span>` : "";
   const tags = (post.tags || []).map((t) =>
     `<button class="tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join("");
@@ -662,6 +665,12 @@ function openPostSheet() {
       <input type="file" id="photoInput" accept="image/*" hidden>
       <img class="photo-preview" id="photoPreview" style="display:none" alt="選択した写真">
       <div class="cat-status" id="catStatus"></div>
+      <div class="cat-debug" id="catDebug"></div>
+      <label class="self-declare" id="selfDeclare" style="display:none">
+        <input type="checkbox" id="selfDeclareCheck">
+        <span>これは猫です（自己申告で投稿する）<br>
+        <span class="muted">判定をすり抜けた猫のための救済です。猫でない写真の投稿は削除される場合があります。投稿には「自己申告🐱」バッジが付きます。</span></span>
+      </label>
     </div>
     <div class="field">
       <label>キャプション（300文字まで）</label>
@@ -678,8 +687,28 @@ function openPostSheet() {
 
   let compressed = null; // {blob, dataUrl, width, height}
   let catResult = null;
+  let selfDeclared = false;
   const statusEl = $("#catStatus");
+  const debugEl = $("#catDebug");
   const submitBtn = $("#submitPostBtn");
+  const debugMode = new URLSearchParams(location.search).has("debug");
+  const pct = (v) => Math.round((v || 0) * 100) + "%";
+  function showDebug(result) {
+    const d = result?.debug;
+    if (!d || (!debugMode && result.isCat)) { debugEl.textContent = ""; return; }
+    const f = d.first || {};
+    const c = d.crop;
+    let text = `判定スコア: COCO猫 ${pct(f.cocoCat)} / COCO犬 ${pct(f.cocoDog)} / MobileNet猫 ${pct(f.mobileCat)} / MobileNet犬 ${pct(f.mobileDog)}`;
+    if (c) text += `｜クロップ後: COCO猫 ${pct(c.cocoCat)} / MobileNet猫 ${pct(c.mobileCat)}`;
+    if (f.cocoTop?.length) text += `｜COCO上位: ${f.cocoTop.join(", ")}`;
+    if (f.mobileTop?.length) text += `｜MobileNet上位: ${f.mobileTop.join(", ")}`;
+    if (d.errors?.length) text += `｜エラー: ${d.errors.join(" / ")}`;
+    debugEl.textContent = text;
+  }
+  $("#selfDeclareCheck").addEventListener("change", (e) => {
+    selfDeclared = e.target.checked;
+    submitBtn.disabled = !(compressed && catResult && (catResult.isCat || selfDeclared));
+  });
 
   $("#cancelPostBtn").addEventListener("click", closeSheet);
   $("#photoDrop").addEventListener("click", () => $("#photoInput").click());
@@ -688,6 +717,10 @@ function openPostSheet() {
     if (!file) return;
     submitBtn.disabled = true;
     catResult = null;
+    selfDeclared = false;
+    $("#selfDeclareCheck").checked = false;
+    $("#selfDeclare").style.display = "none";
+    debugEl.textContent = "";
     statusEl.className = "cat-status checking";
     statusEl.textContent = "写真を圧縮して、猫かどうか判定しています…";
     try {
@@ -697,13 +730,17 @@ function openPostSheet() {
       preview.style.display = "block";
       $("#photoDrop").style.display = "none";
       catResult = await checkCatImage(compressed.blob, functionsInstance);
+      showDebug(catResult);
       if (catResult.isCat) {
         statusEl.className = "cat-status ok";
-        statusEl.textContent = `🐱 猫判定OK ${Math.round(catResult.score * 100)}%${catResult.label ? `（${catResult.label}）` : ""}`;
+        statusEl.textContent = catResult.score > 0
+          ? `🐱 猫判定OK ${Math.round(catResult.score * 100)}%${catResult.label ? `（${catResult.label}）` : ""}`
+          : `🐱 ${catResult.reason}`;
         submitBtn.disabled = false;
       } else {
         statusEl.className = "cat-status ng";
         statusEl.textContent = `🙀 ${catResult.reason}`;
+        $("#selfDeclare").style.display = "flex";
       }
     } catch (err) {
       statusEl.className = "cat-status ng";
@@ -712,7 +749,7 @@ function openPostSheet() {
   });
 
   submitBtn.addEventListener("click", async () => {
-    if (!compressed || !catResult?.isCat) return;
+    if (!compressed || !catResult || (!catResult.isCat && !selfDeclared)) return;
     submitBtn.disabled = true;
     submitBtn.textContent = "投稿中…";
     try {

@@ -102,7 +102,7 @@ Authentication →「設定」→「承認済みドメイン」に、公開先�
 
 | | ブラウザ内判定（デフォルト） | Cloud Functions + Gemini |
 |---|---|---|
-| 方式 | 端末内で二段判定。主判定は COCO-SSD の物体検出（'cat' スコア30%以上で「猫」）、補助は MobileNet の ImageNet 猫カテゴリ（tabby / tiger cat / Persian cat / Siamese cat / Egyptian cat / cougar / lynx）確率合計15%以上。どちらかで通過。通らなければ中央クロップでもう一度判定。犬が強く検出され猫を大きく上回る場合はブロック | 写真を Cloud Functions に送り、Gemini API が判定。イラスト・ぬいぐるみ・画面越しの猫も弾ける |
+| 方式 | 端末内で二段判定。主判定は COCO-SSD の物体検出（'cat' スコア10%以上で「猫」）、補助は MobileNet の ImageNet 猫カテゴリ（tabby / tiger cat / Persian cat / Siamese cat / Egyptian cat / cougar / lynx）確率合計5%以上。どちらかで通過。通らなければ中央クロップでもう一度判定。犬が強く検出され猫を大きく上回る場合はブロック。誤って猫を弾かないことを優先した緩めの閾値で、ブロック時はスコア内訳が小さく表示され、「これは猫です」と自己申告して投稿することもできる（投稿には「自己申告🐱」バッジが付く） | 写真を Cloud Functions に送り、Gemini API が判定。イラスト・ぬいぐるみ・画面越しの猫も弾ける |
 | 費用 | 無料（Spark プランのまま） | **Blaze プラン必須**＋ Gemini API の利用料 |
 | 精度 | 長毛猫など分類が寄りやすい写真も物体検出で拾える。犬や風景は弾ける | 高い。毛色などの説明も返せる |
 | キー管理 | キー自体が存在しない | キーは Secret Manager にのみ保存。クライアントには置かない |

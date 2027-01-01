@@ -3,7 +3,7 @@
  * 投稿データは Firestore から取得するため、ここではキャッシュしない。
  * 更新を出すときは CACHE_VERSION を上げること。
  */
-const CACHE_VERSION = '1.2.0';
+const CACHE_VERSION = '1.3.0';
 const CACHE_PREFIX = 'nekopost-cache-';
 const CACHE_NAME = CACHE_PREFIX + 'v' + CACHE_VERSION;
 

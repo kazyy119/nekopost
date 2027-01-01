@@ -15,16 +15,17 @@
 import { CAT_CHECK_MODE } from "./config.js";
 
 // ---- 閾値（実用寄り。明らかに猫の写真を弾かないことを優先） ----
+// 誤って猫を弾く方が多少緩いより悪いので、閾値は低めに設定する。
 // COCO-SSD が 'cat' をこのスコア以上で検出したら通過
-export const COCO_CAT_THRESHOLD = 0.3;
-// MobileNet の猫カテゴリ確率合計がこれ以上で通過（従来 0.35 → 緩和）
-export const MOBILE_CAT_THRESHOLD = 0.15;
+export const COCO_CAT_THRESHOLD = 0.1;
+// MobileNet の猫カテゴリ確率合計がこれ以上で通過（0.35 → 0.15 → 0.05 と緩和）
+export const MOBILE_CAT_THRESHOLD = 0.05;
 // 犬がこの水準で強く検出され、猫スコアを大きく上回る場合はブロック維持
 // （犬の写真が低スコアの猫誤検出で通ってしまうのを防ぐ）
 export const DOG_STRONG_THRESHOLD = 0.6;
 export const DOG_MARGIN = 0.25;
 // 猫スコアがこの水準以上あれば「曖昧」メッセージ、それ未満は「確認できない」
-const UNCERTAIN_THRESHOLD = 0.08;
+const UNCERTAIN_THRESHOLD = 0.03;
 
 // ImageNet の猫カテゴリ（MobileNet の className に含まれる語）
 const CAT_KEYWORDS = [
@@ -108,17 +109,22 @@ function loadMobileNet() {
 
 async function blobToImage(blob) {
   const url = URL.createObjectURL(blob);
+  const img = new Image();
   try {
-    const img = new Image();
     await new Promise((resolve, reject) => {
       img.onload = resolve;
       img.onerror = reject;
       img.src = url;
     });
-    return img;
-  } finally {
-    // 画像はデコード済みなので、少し待ってから revoke しても描画には影響しない
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    // デコード完了まで待つ。object URL は判定が終わるまで revoke しないこと。
+    // 以前は 5 秒で revoke していたため、初回のモデル読み込み（数MB）に
+    // 時間がかかると画像が読めなくなり、明らかに猫の写真でもスコア 0 で
+    // ブロックされていた（実測では COCO 猫 98% / MobileNet 猫合計 86% の写真）。
+    if (img.decode) await img.decode().catch(() => {});
+    return { img, url };
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
   }
 }
 
@@ -137,14 +143,15 @@ function centerCrop(img, ratio = 0.75) {
 }
 
 async function runCoco(model, img) {
-  const detections = await model.detect(img);
+  const detections = await model.detect(img, 20, 0.01);
   let cat = 0;
   let dog = 0;
   for (const d of detections) {
     if (d.class === "cat") cat = Math.max(cat, d.score);
     else if (d.class === "dog") dog = Math.max(dog, d.score);
   }
-  return { cat, dog };
+  const top = detections.slice(0, 3).map((d) => `${d.class} ${Math.round(d.score * 100)}%`);
+  return { cat, dog, top };
 }
 
 async function runMobileNet(model, img) {
@@ -161,95 +168,110 @@ async function runMobileNet(model, img) {
       dog += p.probability;
     }
   }
-  return { cat, dog, label: topCatLabel };
+  const top = predictions.slice(0, 3).map((p) => `${p.className.split(",")[0]} ${Math.round(p.probability * 100)}%`);
+  return { cat, dog, label: topCatLabel, top };
 }
 
 async function checkCatBrowser(blob) {
-  const img = await blobToImage(blob);
+  const { img, url } = await blobToImage(blob);
+  const debug = { errors: [] };
+  try {
+    // 2モデルを並行読み込み。片方が失敗してももう片方で判定する
+    const [cocoModel, mobileModel] = await Promise.all([
+      loadCoco().catch((e) => { debug.errors.push("COCO読込: " + e.message); return null; }),
+      loadMobileNet().catch((e) => { debug.errors.push("MobileNet読込: " + e.message); return null; }),
+    ]);
+    debug.cocoLoaded = !!cocoModel;
+    debug.mobileLoaded = !!mobileModel;
 
-  // 2モデルを並行読み込み。片方が失敗してももう片方で判定する
-  const [cocoModel, mobileModel] = await Promise.all([
-    loadCoco().catch(() => null),
-    loadMobileNet().catch(() => null),
-  ]);
-
-  // 両方とも読み込めない場合は、判定不能で全投稿を止めないよう通過させる
-  // （CDN障害時などのフォールバック。score は 0 で表示される）
-  if (!cocoModel && !mobileModel) {
-    return {
-      isCat: true,
-      score: 0,
-      label: null,
-      reason: "猫判定モデルを読み込めなかったため、判定をスキップしました",
-    };
-  }
-
-  const [coco, mobile] = await Promise.all([
-    cocoModel ? runCoco(cocoModel, img).catch(() => ({ cat: 0, dog: 0 })) : { cat: 0, dog: 0 },
-    mobileModel
-      ? runMobileNet(mobileModel, img).catch(() => ({ cat: 0, dog: 0, label: null }))
-      : { cat: 0, dog: 0, label: null },
-  ]);
-
-  let scores = {
-    cocoCat: coco.cat,
-    cocoDog: coco.dog,
-    mobileCat: mobile.cat,
-    mobileDog: mobile.dog,
-  };
-  let decision = decideCat(scores);
-
-  // 通らなかった場合だけ、中央クロップでもう一度見る（負荷は失敗時のみ）
-  // 猫が画面中央に大きく写っている写真で効く
-  if (!decision.isCat && !decision.dogDominant && (cocoModel || mobileModel)) {
-    try {
-      const crop = centerCrop(img);
-      const [coco2, mobile2] = await Promise.all([
-        cocoModel ? runCoco(cocoModel, crop).catch(() => ({ cat: 0, dog: 0 })) : { cat: 0, dog: 0 },
-        mobileModel
-          ? runMobileNet(mobileModel, crop).catch(() => ({ cat: 0, dog: 0, label: null }))
-          : { cat: 0, dog: 0, label: null },
-      ]);
-      scores = {
-        cocoCat: Math.max(scores.cocoCat, coco2.cat),
-        cocoDog: Math.max(scores.cocoDog, coco2.dog),
-        mobileCat: Math.max(scores.mobileCat, mobile2.cat),
-        mobileDog: Math.max(scores.mobileDog, mobile2.dog),
+    // 両方とも読み込めない場合は、判定不能で全投稿を止めないよう通過させる
+    if (!cocoModel && !mobileModel) {
+      return {
+        isCat: true, score: 0, label: null, debug,
+        reason: "猫判定モデルを読み込めなかったため、判定をスキップしました",
       };
-      if (!mobile.label && mobile2.label) mobile.label = mobile2.label;
-      decision = decideCat(scores);
-    } catch (e) {
-      // クロップ判定の失敗は無視して1回目の結果を使う
     }
-  }
 
-  if (decision.isCat) {
-    return {
-      isCat: true,
-      score: decision.score,
-      label: mobile.label || null,
-      reason: "猫を確認しました",
+    let inferenceOk = 0;
+    const runBoth = async (target, tag) => {
+      const [coco, mobile] = await Promise.all([
+        cocoModel
+          ? runCoco(cocoModel, target).then((r) => { inferenceOk++; return r; })
+              .catch((e) => { debug.errors.push(`COCO判定${tag}: ` + e.message); return { cat: 0, dog: 0, top: [] }; })
+          : { cat: 0, dog: 0, top: [] },
+        mobileModel
+          ? runMobileNet(mobileModel, target).then((r) => { inferenceOk++; return r; })
+              .catch((e) => { debug.errors.push(`MobileNet判定${tag}: ` + e.message); return { cat: 0, dog: 0, label: null, top: [] }; })
+          : { cat: 0, dog: 0, label: null, top: [] },
+      ]);
+      return { coco, mobile };
     };
-  }
-  if (decision.dogDominant) {
-    return {
-      isCat: false,
-      score: decision.score,
-      reason: "猫ではなく、犬の写真のようです。ネコポストは猫だけ投稿できます",
+
+    const first = await runBoth(img, "");
+    let scores = {
+      cocoCat: first.coco.cat, cocoDog: first.coco.dog,
+      mobileCat: first.mobile.cat, mobileDog: first.mobile.dog,
     };
-  }
-  if (decision.uncertain) {
+    debug.first = { ...scores, cocoTop: first.coco.top, mobileTop: first.mobile.top };
+    let label = first.mobile.label;
+    let decision = decideCat(scores);
+
+    // 通らなかった場合だけ、中央クロップでもう一度見る（負荷は失敗時のみ）
+    if (!decision.isCat && !decision.dogDominant) {
+      try {
+        const crop = centerCrop(img);
+        const second = await runBoth(crop, "(クロップ)");
+        debug.crop = {
+          cocoCat: second.coco.cat, cocoDog: second.coco.dog,
+          mobileCat: second.mobile.cat, mobileDog: second.mobile.dog,
+          cocoTop: second.coco.top, mobileTop: second.mobile.top,
+        };
+        scores = {
+          cocoCat: Math.max(scores.cocoCat, second.coco.cat),
+          cocoDog: Math.max(scores.cocoDog, second.coco.dog),
+          mobileCat: Math.max(scores.mobileCat, second.mobile.cat),
+          mobileDog: Math.max(scores.mobileDog, second.mobile.dog),
+        };
+        if (!label && second.mobile.label) label = second.mobile.label;
+        decision = decideCat(scores);
+      } catch (e) {
+        debug.errors.push("クロップ判定: " + e.message);
+      }
+    }
+    debug.scores = scores;
+    debug.dogDominant = decision.dogDominant;
+
+    // 推論が一度も成功していない（モデル障害・WebGL不可など）場合は
+    // スコア 0 で猫を弾かず、判定スキップとして通過させる
+    if (inferenceOk === 0) {
+      return {
+        isCat: true, score: 0, label: null, debug,
+        reason: "猫判定を実行できなかったため、判定をスキップしました",
+      };
+    }
+
+    if (decision.isCat) {
+      return { isCat: true, score: decision.score, label: label || null, debug, reason: "猫を確認しました" };
+    }
+    if (decision.dogDominant) {
+      return {
+        isCat: false, score: decision.score, debug,
+        reason: "猫ではなく、犬の写真のようです。ネコポストは猫だけ投稿できます",
+      };
+    }
+    if (decision.uncertain) {
+      return {
+        isCat: false, score: decision.score, debug,
+        reason: "猫かどうか判定が曖昧でした。猫がはっきり写った写真で試してください",
+      };
+    }
     return {
-      isCat: false,
-      score: decision.score,
-      reason: "猫かどうか判定が曖昧でした。猫がはっきり写った写真で試してください",
+      isCat: false, score: decision.score, debug,
+      reason: "猫が写っていることを確認できませんでした。ネコポストは猫だけ投稿できます",
     };
+  } finally {
+    URL.revokeObjectURL(url);
   }
-  return {
-    isCat: false,
-    score: decision.score,
-    reason: "猫が写っていることを確認できませんでした。ネコポストは猫だけ投稿できます",
-  };
 }
 
 async function checkCatFunctions(blob, functionsInstance) {
