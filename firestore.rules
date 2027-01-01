@@ -1,0 +1,115 @@
+rules_version = '2';
+
+// ネコポスト Firestore セキュリティルール
+// 方針:
+// - 読み取りはログイン済み（匿名含む）全員可
+// - 書き込みは認証必須。自分のデータのみ作成・変更・削除可
+// - 投稿の削除は作成者本人、または custom claim admin=true の管理者のみ
+// - フィールド検証（型・長さ・enum）を行い、他人の投稿の書き換えを防ぐ
+// - 写真は Storage 不使用。posts.imageData に base64 JPEG を保存（無料プラン完結）
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return signedIn() && request.auth.token.admin == true;
+    }
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function validString(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    // ---- ユーザープロフィール ----
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if isOwner(uid)
+        && validString(request.resource.data.displayName, 30)
+        && validString(request.resource.data.photoURL, 500);
+      allow update: if isOwner(uid)
+        && validString(request.resource.data.displayName, 30)
+        && validString(request.resource.data.photoURL, 500)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isAdmin();
+
+      // 保存ブックマーク（本人のみ読み書き）
+      match /saves/{postId} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+
+    // ---- 投稿 ----
+    match /posts/{postId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+             'authorId', 'authorName', 'authorPhoto', 'imageData',
+             'imageWidth', 'imageHeight', 'caption', 'tags',
+             'catScore', 'sample', 'createdAt'])
+        && request.resource.data.authorId == request.auth.uid
+        && validString(request.resource.data.authorName, 30)
+        && validString(request.resource.data.authorPhoto, 500)
+        // 画像は Storage を使わずドキュメント内 base64 データURL。
+        // Firestore の 1MiB 上限に対し、画像単体は 700,000 文字以下に制限
+        // （クライアント側は目標 400,000 文字以下まで圧縮する）。
+        && request.resource.data.imageData is string
+        && request.resource.data.imageData.size() > 23
+        && request.resource.data.imageData.size() <= 700000
+        && request.resource.data.imageData.matches(
+             'data:image/jpeg;base64,[A-Za-z0-9+/=]+')
+        && request.resource.data.imageWidth is number
+        && request.resource.data.imageWidth > 0
+        && request.resource.data.imageWidth <= 2000
+        && request.resource.data.imageHeight is number
+        && request.resource.data.imageHeight > 0
+        && request.resource.data.imageHeight <= 2000
+        && validString(request.resource.data.caption, 300)
+        && request.resource.data.tags is list
+        && request.resource.data.tags.size() <= 5
+        && request.resource.data.catScore is number
+        && request.resource.data.catScore >= 0
+        && request.resource.data.catScore <= 1
+        && request.resource.data.sample is bool
+        && request.resource.data.createdAt == request.time;
+
+      // 投稿本文の編集は現行UIにないため、更新は全面禁止（他人の書き換え防止）
+      allow update: if false;
+
+      allow delete: if isOwner(resource.data.authorId) || isAdmin();
+
+      // ---- コメント ----
+      match /comments/{commentId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.authorId == request.auth.uid
+          && validString(request.resource.data.authorName, 30)
+          && validString(request.resource.data.authorPhoto, 500)
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 300
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(resource.data.authorId) || isAdmin();
+      }
+
+      // ---- リアクション（1人1投稿1つ。ドキュメントID = uid） ----
+      match /likes/{uid} {
+        allow read: if signedIn();
+        allow create, update: if isOwner(uid)
+          && request.resource.data.type in ['paw', 'heart', 'fish', 'yarn', 'star', 'cat']
+          && request.resource.data.keys().hasOnly(['type', 'createdAt']);
+        allow delete: if isOwner(uid) || isAdmin();
+      }
+    }
+
+    // 上記以外は全て禁止
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
