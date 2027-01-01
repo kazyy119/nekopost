@@ -189,6 +189,25 @@ nav.bottom .nav-ico{font-size:20px; line-height:1}
 .toast.show{opacity:1}
 .profile-head{text-align:center; padding:24px 16px 8px}
 .profile-head .avatar{width:84px; height:84px; font-size:42px; margin:0 auto 10px}
+
+.feed-tabs{
+  display:flex; background:var(--surface); border:1px solid var(--border);
+  border-radius:999px; padding:4px; margin-bottom:14px; box-shadow:var(--shadow);
+}
+.feed-tabs button{
+  flex:1; padding:9px 0; border-radius:999px; font-weight:700; color:var(--muted);
+  position:relative; transition:background .15s, color .15s;
+}
+.feed-tabs button.active{background:var(--coral); color:#fff}
+.author-link{display:flex; align-items:center; gap:10px; text-align:left; padding:0; min-width:0}
+.author-meta{display:flex; flex-direction:column; min-width:0}
+.author-link .author-name{white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.follow-counts{display:flex; gap:22px; justify-content:center; margin-top:10px}
+.follow-counts button{color:var(--muted); font-size:14px; padding:4px 2px}
+.follow-counts strong{color:var(--text); font-size:16px}
+.user-row{display:flex; align-items:center; gap:10px; padding:10px 2px; border-bottom:1px solid var(--border)}
+.user-row:last-child{border-bottom:none}
+.user-row-main{display:flex; align-items:center; gap:10px; flex:1; text-align:left; min-width:0; padding:0}
 .muted{color:var(--muted); font-size:13px}
 .row{display:flex; gap:10px; align-items:center}
 .grow{flex:1}

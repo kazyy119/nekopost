@@ -115,6 +115,10 @@ if (CAT_CHECK_MODE === "functions") {
 let currentUser = null;
 let myProfile = null;
 let currentTab = "home";
+let homeFeed = "recommend"; // "recommend" | "following"
+let viewingUid = null; // 他人のプロフィール表示中
+let viewingProfile = null;
+let myFollowing = new Set(); // 自分がフォロー中のuid
 let tagFilter = null;
 let posts = [];
 let likesByPost = new Map(); // postId -> [{uid, type}]
@@ -144,7 +148,7 @@ authMod.onAuthStateChanged(auth, async (user) => {
   $("#bottomNav").style.display = "flex";
   $("#accountBtn").style.display = "grid";
   await ensureProfile(user);
-  watchSaves();
+  watchFollowing();
   subscribePosts();
 });
 
@@ -196,11 +200,17 @@ function renderLogin() {
 function subscribePosts() {
   clearListeners();
   watchSaves();
+  watchFollowing();
   let q;
   if (currentTab === "mypage") {
     q = fsMod.query(
       fsMod.collection(db, "posts"),
       fsMod.where("authorId", "==", currentUser.uid)
+    );
+  } else if (currentTab === "profile" && viewingUid) {
+    q = fsMod.query(
+      fsMod.collection(db, "posts"),
+      fsMod.where("authorId", "==", viewingUid)
     );
   } else if (tagFilter) {
     q = fsMod.query(
@@ -211,7 +221,7 @@ function subscribePosts() {
     q = fsMod.query(
       fsMod.collection(db, "posts"),
       fsMod.orderBy("createdAt", "desc"),
-      fsMod.limit(50)
+      fsMod.limit(currentTab === "home" && homeFeed === "following" ? 100 : 50)
     );
   }
   const unsub = fsMod.onSnapshot(q, (snap) => {
@@ -220,12 +230,180 @@ function subscribePosts() {
     if (currentTab === "saved") {
       posts = posts.filter((p) => mySaves.has(p.id));
     }
+    if (currentTab === "home" && homeFeed === "following" && !tagFilter) {
+      posts = posts.filter((p) => p.authorId === currentUser.uid || myFollowing.has(p.authorId));
+    } else if (currentTab === "home" && homeFeed === "following" && tagFilter) {
+      posts = posts.filter((p) => p.authorId === currentUser.uid || myFollowing.has(p.authorId));
+    }
     renderMain();
     watchPostChildren();
   }, (err) => {
     main.innerHTML = `<div class="center-box"><div class="big">🙀</div>読み込みに失敗しました。<br><span class="muted">${esc(err.message)}</span></div>`;
   });
   unsubscribers.push(unsub);
+}
+
+// ---------- フォロー ----------
+// follows/{followerId}_{followeeId} の単一コレクション。
+// 書き込みは1ドキュメントのみで、フォロー中一覧・フォロワー数はクエリで取得する。
+function followDocId(followerId, followeeId) {
+  return `${followerId}_${followeeId}`;
+}
+
+function watchFollowing() {
+  if (!currentUser) return;
+  const q = fsMod.query(
+    fsMod.collection(db, "follows"),
+    fsMod.where("followerId", "==", currentUser.uid)
+  );
+  const unsub = fsMod.onSnapshot(q, (snap) => {
+    myFollowing = new Set(snap.docs.map((d) => d.data().followeeId));
+    updateFollowButtons();
+    const el = document.querySelector("[data-my-following-count]");
+    if (el) el.textContent = myFollowing.size;
+    if (currentTab === "home" && homeFeed === "following") renderMain();
+  }, () => {
+    // ルール未公開などで読めない場合は空として扱い、アプリ全体は止めない
+    myFollowing = new Set();
+  });
+  unsubscribers.push(unsub);
+}
+
+async function toggleFollow(targetUid) {
+  if (!targetUid || targetUid === currentUser.uid) return;
+  const ref = fsMod.doc(db, "follows", followDocId(currentUser.uid, targetUid));
+  try {
+    if (myFollowing.has(targetUid)) {
+      await fsMod.deleteDoc(ref);
+      toast("フォローを解除しました");
+    } else {
+      await fsMod.setDoc(ref, {
+        followerId: currentUser.uid,
+        followeeId: targetUid,
+        createdAt: fsMod.serverTimestamp(),
+      });
+      toast("フォローしました🐾");
+    }
+  } catch (e) {
+    toast("フォロー操作に失敗しました: " + e.message);
+  }
+}
+
+function followBtnHtml(targetUid) {
+  if (!targetUid || targetUid === currentUser?.uid) return "";
+  const following = myFollowing.has(targetUid);
+  return `<button class="btn small ${following ? "ghost" : ""}" data-follow-btn="${esc(targetUid)}">${following ? "フォロー中" : "フォローする"}</button>`;
+}
+
+function updateFollowButtons() {
+  document.querySelectorAll("[data-follow-btn]").forEach((btn) => {
+    const following = myFollowing.has(btn.dataset.followBtn);
+    btn.textContent = following ? "フォロー中" : "フォローする";
+    btn.classList.toggle("ghost", following);
+  });
+}
+
+async function followCounts(uid) {
+  try {
+    const followersQ = fsMod.query(fsMod.collection(db, "follows"), fsMod.where("followeeId", "==", uid));
+    const followingQ = fsMod.query(fsMod.collection(db, "follows"), fsMod.where("followerId", "==", uid));
+    if (fsMod.getCountFromServer) {
+      const [a, b] = await Promise.all([fsMod.getCountFromServer(followersQ), fsMod.getCountFromServer(followingQ)]);
+      return { followers: a.data().count, following: b.data().count };
+    }
+    const [a, b] = await Promise.all([fsMod.getDocs(followersQ), fsMod.getDocs(followingQ)]);
+    return { followers: a.size, following: b.size };
+  } catch {
+    return { followers: null, following: null };
+  }
+}
+
+function countsHtml(uid, isMe) {
+  return `<div class="follow-counts">
+    <button data-follow-list="following" data-uid="${esc(uid)}"><strong ${isMe ? "data-my-following-count" : `data-following-count="${esc(uid)}"`}>-</strong> フォロー中</button>
+    <button data-follow-list="followers" data-uid="${esc(uid)}"><strong data-follower-count="${esc(uid)}">-</strong> フォロワー</button>
+  </div>`;
+}
+
+async function fillCounts(uid) {
+  const { followers, following } = await followCounts(uid);
+  document.querySelectorAll(`[data-follower-count="${uid}"]`).forEach((el) => {
+    el.textContent = followers ?? "-";
+  });
+  if (uid !== currentUser.uid) {
+    document.querySelectorAll(`[data-following-count="${uid}"]`).forEach((el) => {
+      el.textContent = following ?? "-";
+    });
+  } else {
+    const el = document.querySelector("[data-my-following-count]");
+    if (el) el.textContent = myFollowing.size;
+  }
+}
+
+async function openFollowList(uid, kind) {
+  openSheet(`<h2>${kind === "followers" ? "フォロワー" : "フォロー中"}</h2><div class="muted">読み込み中…</div>`);
+  try {
+    const field = kind === "followers" ? "followeeId" : "followerId";
+    const snap = await fsMod.getDocs(
+      fsMod.query(fsMod.collection(db, "follows"), fsMod.where(field, "==", uid))
+    );
+    const ids = snap.docs.map((d) => kind === "followers" ? d.data().followerId : d.data().followeeId);
+    if (!ids.length) {
+      openSheet(`<h2>${kind === "followers" ? "フォロワー" : "フォロー中"}</h2>
+        <div class="center-box"><div class="big">🐈</div>${kind === "followers" ? "まだフォロワーはいません。" : "まだ誰もフォローしていません。"}</div>`);
+      return;
+    }
+    const profiles = await Promise.all(ids.map(async (id) => {
+      const docSnap = await fsMod.getDoc(fsMod.doc(db, "users", id)).catch(() => null);
+      return { uid: id, ...(docSnap?.exists() ? docSnap.data() : {}) };
+    }));
+    openSheet(`<h2>${kind === "followers" ? "フォロワー" : "フォロー中"}</h2>` +
+      profiles.map((pr) => `
+        <div class="user-row">
+          <button class="user-row-main" data-open-profile="${esc(pr.uid)}">
+            ${avatarHtml(pr.displayName, pr.photoURL)}
+            <span class="author-name">${esc(pr.displayName || "ねこ好き")}</span>
+          </button>
+          ${followBtnHtml(pr.uid)}
+        </div>`).join(""));
+    bindProfileLinks(sheet);
+    sheet.querySelectorAll("[data-follow-btn]").forEach((btn) =>
+      btn.addEventListener("click", () => toggleFollow(btn.dataset.followBtn)));
+  } catch (e) {
+    openSheet(`<h2>${kind === "followers" ? "フォロワー" : "フォロー中"}</h2>
+      <div class="center-box">読み込みに失敗しました。<br><span class="muted">${esc(e.message)}</span></div>`);
+  }
+}
+
+function bindProfileLinks(root) {
+  root.querySelectorAll("[data-open-profile]").forEach((el) =>
+    el.addEventListener("click", () => openProfile(el.dataset.openProfile)));
+  root.querySelectorAll("[data-follow-list]").forEach((el) =>
+    el.addEventListener("click", () => openFollowList(el.dataset.uid, el.dataset.followList)));
+}
+
+async function openProfile(uid) {
+  if (!uid) return;
+  closeSheet();
+  if (uid === currentUser.uid) {
+    currentTab = "mypage";
+    viewingUid = null;
+    syncNav();
+    subscribePosts();
+    return;
+  }
+  viewingUid = uid;
+  viewingProfile = null;
+  currentTab = "profile";
+  syncNav();
+  subscribePosts();
+  try {
+    const snap = await fsMod.getDoc(fsMod.doc(db, "users", uid));
+    if (viewingUid === uid) {
+      viewingProfile = snap.exists() ? snap.data() : {};
+      renderMain();
+    }
+  } catch { /* 投稿側のauthorNameで代替表示 */ }
 }
 
 function watchSaves() {
@@ -259,24 +437,84 @@ function watchPostChildren() {
 }
 
 // ---------- 描画 ----------
+function feedTabsHtml() {
+  return `<div class="feed-tabs" role="tablist">
+    <button role="tab" data-feed-tab="recommend" class="${homeFeed === "recommend" ? "active" : ""}">おすすめ</button>
+    <button role="tab" data-feed-tab="following" class="${homeFeed === "following" ? "active" : ""}">フォロー中</button>
+  </div>`;
+}
+
+function bindFeedTabs() {
+  main.querySelectorAll("[data-feed-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      if (homeFeed === btn.dataset.feedTab) return;
+      homeFeed = btn.dataset.feedTab;
+      subscribePosts();
+    }));
+}
+
+function renderProfilePage() {
+  const uid = viewingUid;
+  const name = viewingProfile?.displayName || posts[0]?.authorName || "ねこ好き";
+  const photo = viewingProfile?.photoURL || posts[0]?.authorPhoto || "";
+  main.innerHTML = `
+    <button class="btn ghost small" id="backHomeBtn" style="margin-bottom:12px">← ホームに戻る</button>
+    <div class="card">
+      <div class="profile-head">
+        ${avatarHtml(name, photo)}
+        <div class="author-name" style="font-size:19px">${esc(name)}</div>
+        ${countsHtml(uid, false)}
+        <div style="margin-top:12px">${followBtnHtml(uid)}</div>
+      </div>
+    </div>
+    <h3 style="margin:18px 4px 10px">${esc(name)}さんの投稿</h3>
+    ${posts.length ? posts.map(postCardHtml).join("") : `<div class="center-box"><div class="big">🐈</div>まだ投稿がありません。</div>`}`;
+  bindPostEvents();
+  bindProfileLinks(main);
+  fillCounts(uid);
+  $("#backHomeBtn").addEventListener("click", () => {
+    viewingUid = null;
+    currentTab = "home";
+    syncNav();
+    subscribePosts();
+  });
+}
+
 function renderMain() {
   if (currentTab === "mypage") {
     renderMyPage();
+    return;
+  }
+  if (currentTab === "profile") {
+    renderProfilePage();
     return;
   }
   const filterHtml = tagFilter
     ? `<div class="tag-filter"><span>#${esc(tagFilter)}</span>
        <button class="btn ghost small" id="clearTagBtn">絞り込み解除</button></div>`
     : "";
+  const tabsHtml = currentTab === "home" ? feedTabsHtml() : "";
   if (posts.length === 0) {
-    main.innerHTML = filterHtml + `
-      <div class="center-box"><div class="big">🐈</div>
-      ${currentTab === "saved" ? "保存した投稿はまだありません。" : "まだ投稿がありません。<br>最初の猫を投稿しましょう！"}
-      </div>`;
+    let emptyMsg;
+    if (currentTab === "saved") {
+      emptyMsg = "保存した投稿はまだありません。";
+    } else if (currentTab === "home" && homeFeed === "following" && myFollowing.size === 0) {
+      emptyMsg = `まだ誰もフォローしていません。<br>気になる猫の投稿者名をタップして、フォローしてみましょう。
+        <div style="margin-top:16px"><button class="btn" id="goRecommendBtn">おすすめを見る</button></div>`;
+    } else if (currentTab === "home" && homeFeed === "following") {
+      emptyMsg = "フォロー中の人の新しい投稿はまだありません。";
+    } else {
+      emptyMsg = "まだ投稿がありません。<br>最初の猫を投稿しましょう！";
+    }
+    main.innerHTML = tabsHtml + filterHtml + `
+      <div class="center-box"><div class="big">🐈</div>${emptyMsg}</div>`;
   } else {
-    main.innerHTML = filterHtml + posts.map(postCardHtml).join("");
+    main.innerHTML = tabsHtml + filterHtml + posts.map(postCardHtml).join("");
   }
+  bindFeedTabs();
   bindPostEvents();
+  const goBtn = $("#goRecommendBtn");
+  if (goBtn) goBtn.addEventListener("click", () => { homeFeed = "recommend"; subscribePosts(); });
   const clearBtn = $("#clearTagBtn");
   if (clearBtn) clearBtn.addEventListener("click", () => { tagFilter = null; subscribePosts(); });
 }
@@ -301,11 +539,14 @@ function postCardHtml(post) {
   return `
   <article class="card" data-post="${post.id}">
     <div class="post-head">
-      ${avatarHtml(post.authorName, post.authorPhoto)}
-      <div class="grow">
-        <div class="author-name">${esc(post.authorName || "ねこ好き")}</div>
-        <div class="post-time">${timeAgo(post.createdAt)}</div>
-      </div>
+      <button class="author-link" data-open-profile="${esc(post.authorId || "")}" aria-label="プロフィールを見る">
+        ${avatarHtml(post.authorName, post.authorPhoto)}
+        <span class="author-meta">
+          <span class="author-name">${esc(post.authorName || "ねこ好き")}</span>
+          <span class="post-time">${timeAgo(post.createdAt)}</span>
+        </span>
+      </button>
+      <div class="grow"></div>
       ${sampleBadge}${scoreBadge}
       ${mine ? `<button class="comment-del" data-delete-post="${post.id}" aria-label="投稿を削除">🗑</button>` : ""}
     </div>
@@ -365,6 +606,9 @@ function updateSaveButtons() {
 function bindPostEvents() {
   posts.forEach((p) => updateReactionUI(p.id));
   updateSaveButtons();
+  bindProfileLinks(main);
+  main.querySelectorAll("[data-follow-btn]").forEach((btn) =>
+    btn.addEventListener("click", () => toggleFollow(btn.dataset.followBtn)));
 
   main.querySelectorAll("[data-tag]").forEach((el) =>
     el.addEventListener("click", () => { tagFilter = el.dataset.tag; currentTab = "home"; syncNav(); subscribePosts(); }));
@@ -533,6 +777,7 @@ function renderMyPage() {
         ${avatarHtml(myProfile?.displayName, myProfile?.photoURL)}
         <div class="author-name" style="font-size:19px">${esc(myProfile?.displayName || "ねこ好き")}</div>
         <div class="muted">${isGuest ? "ゲストアカウント" : esc(currentUser.email || "Googleアカウント")}</div>
+        ${countsHtml(currentUser.uid, true)}
       </div>
       <div style="padding:14px 18px 18px">
         <div class="field">
@@ -556,6 +801,7 @@ function renderMyPage() {
     <h3 style="margin:18px 4px 10px">自分の投稿</h3>
     ${posts.length ? posts.map(postCardHtml).join("") : `<div class="center-box"><div class="big">🐈</div>まだ投稿がありません。</div>`}`;
   bindPostEvents();
+  fillCounts(currentUser.uid);
 
   $("#saveNameBtn").addEventListener("click", async () => {
     const name = $("#displayNameInput").value.trim();

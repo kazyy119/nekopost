@@ -7,6 +7,7 @@ rules_version = '2';
 // - 投稿の削除は作成者本人、または custom claim admin=true の管理者のみ
 // - フィールド検証（型・長さ・enum）を行い、他人の投稿の書き換えを防ぐ
 // - 写真は Storage 不使用。posts.imageData に base64 JPEG を保存（無料プラン完結）
+// - フォローは follows/{followerId}_{followeeId}。作成・削除はフォローする本人のみ
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -105,6 +106,22 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['type', 'createdAt']);
         allow delete: if isOwner(uid) || isAdmin();
       }
+    }
+
+    // ---- フォロー関係（ドキュメントID = followerId_followeeId） ----
+    match /follows/{followId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['followerId', 'followeeId', 'createdAt'])
+        && request.resource.data.followerId == request.auth.uid
+        && request.resource.data.followeeId is string
+        && request.resource.data.followeeId.size() > 0
+        && request.resource.data.followeeId.size() <= 128
+        && request.resource.data.followeeId != request.auth.uid
+        && followId == request.resource.data.followerId + '_' + request.resource.data.followeeId
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(resource.data.followerId) || isAdmin();
     }
 
     // 上記以外は全て禁止
