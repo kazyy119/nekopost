@@ -203,3 +203,4 @@ firestore.rules         … Firestore セキュリティルール
 functions/              … Cloud Functions 雛形（Gemini 猫判定・任意）
 firebase.json           … Firebase CLI 用設定
 ```
+
