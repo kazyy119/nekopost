@@ -700,6 +700,9 @@ function openPostSheet() {
     const c = d.crop;
     let text = `判定スコア: COCO猫 ${pct(f.cocoCat)} / COCO犬 ${pct(f.cocoDog)} / MobileNet猫 ${pct(f.mobileCat)} / MobileNet犬 ${pct(f.mobileDog)}`;
     if (c) text += `｜クロップ後: COCO猫 ${pct(c.cocoCat)} / MobileNet猫 ${pct(c.mobileCat)}`;
+    if (d.backend) text += `｜backend: ${d.backend}`;
+    if (d.input) text += `｜入力: 元${d.input.natural}→canvas${d.input.canvas} 平均色${d.input.mean ? d.input.mean.join("/") : "?"} blob${d.input.blobBytes}B`;
+    if (d.cropSize) text += `｜クロップ${d.cropSize}`;
     if (f.cocoTop?.length) text += `｜COCO上位: ${f.cocoTop.join(", ")}`;
     if (f.mobileTop?.length) text += `｜MobileNet上位: ${f.mobileTop.join(", ")}`;
     if (d.errors?.length) text += `｜エラー: ${d.errors.join(" / ")}`;

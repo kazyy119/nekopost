@@ -82,6 +82,31 @@ export function decideCat(s) {
 
 let cocoPromise = null;
 let mobilePromise = null;
+let backendPromise = null;
+
+// WebGL バックエンドは端末・ドライバによって半精度演算やテクスチャ経路で
+// 推論結果が壊れることがある（実機で COCO 猫 1% / MobileNet 猫 0% を確認。
+// 同じ画像を Node の CPU 推論にかけると COCO 猫 98% / MobileNet 猫 86%）。
+// 確実性を優先し、モデル読み込み前に CPU バックエンドへ固定する。
+function ensureBackend(debug) {
+  if (!backendPromise) {
+    backendPromise = (async () => {
+      const tf = window.tf;
+      if (!tf) return "tf未読込";
+      try {
+        if (tf.getBackend && tf.getBackend() !== "cpu") {
+          await tf.setBackend("cpu");
+        }
+        await tf.ready();
+      } catch (e) {
+        debug.errors.push("CPUバックエンド切替: " + e.message);
+        backendPromise = null; // 次回リトライ可能に
+      }
+      return tf.getBackend ? tf.getBackend() : "不明";
+    })();
+  }
+  return backendPromise;
+}
 
 function loadCoco() {
   if (!cocoPromise) {
@@ -128,7 +153,42 @@ async function blobToImage(blob) {
   }
 }
 
-// 中央を正方形にクロップした canvas（2回目の視点用）
+// 推論入力の正規化: <img> を直接モデルに渡さず、いったん canvas に描画した
+// ものを渡す。img 直接渡しは tf.browser.fromPixels の経路が端末依存で、
+// デコード直後や object URL の状態によって壊れた入力になることがある。
+// canvas 化すればピクセルが確定し、寸法も長辺 640px に揃う。
+function imageToCanvas(img, maxLong = 640) {
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const scale = Math.min(1, maxLong / Math.max(w, h));
+  const cw = Math.max(1, Math.round(w * scale));
+  const ch = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, cw, ch);
+  return canvas;
+}
+
+// canvas の平均色（入力が真っ黒・真っ白に壊れていないかの確認用）
+function canvasMeanColor(canvas) {
+  try {
+    const t = document.createElement("canvas");
+    t.width = 16; t.height = 16;
+    const ctx = t.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(canvas, 0, 0, 16, 16);
+    const d = ctx.getImageData(0, 0, 16, 16).data;
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+    const n = d.length / 4;
+    return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+  } catch {
+    return null;
+  }
+}
+
+// 中央を正方形にクロップした canvas（2回目の視点用）。入力は正規化済み canvas。
 function centerCrop(img, ratio = 0.75) {
   const w = img.naturalWidth || img.width;
   const h = img.naturalHeight || img.height;
@@ -176,6 +236,17 @@ async function checkCatBrowser(blob) {
   const { img, url } = await blobToImage(blob);
   const debug = { errors: [] };
   try {
+    // 推論入力を canvas に正規化してから判定する（img 直接渡しを避ける）
+    const input = imageToCanvas(img);
+    debug.input = {
+      natural: `${img.naturalWidth}x${img.naturalHeight}`,
+      canvas: `${input.width}x${input.height}`,
+      mean: canvasMeanColor(input),
+      blobBytes: blob.size,
+      blobType: blob.type,
+    };
+    // モデル読み込み前に CPU バックエンドへ固定（WebGL 誤動作回避）
+    debug.backend = await ensureBackend(debug);
     // 2モデルを並行読み込み。片方が失敗してももう片方で判定する
     const [cocoModel, mobileModel] = await Promise.all([
       loadCoco().catch((e) => { debug.errors.push("COCO読込: " + e.message); return null; }),
@@ -193,21 +264,24 @@ async function checkCatBrowser(blob) {
     }
 
     let inferenceOk = 0;
+    // CPU バックエンドでは並行推論しても速くならず、競合の温床になるため直列実行
     const runBoth = async (target, tag) => {
-      const [coco, mobile] = await Promise.all([
-        cocoModel
-          ? runCoco(cocoModel, target).then((r) => { inferenceOk++; return r; })
-              .catch((e) => { debug.errors.push(`COCO判定${tag}: ` + e.message); return { cat: 0, dog: 0, top: [] }; })
-          : { cat: 0, dog: 0, top: [] },
-        mobileModel
-          ? runMobileNet(mobileModel, target).then((r) => { inferenceOk++; return r; })
-              .catch((e) => { debug.errors.push(`MobileNet判定${tag}: ` + e.message); return { cat: 0, dog: 0, label: null, top: [] }; })
-          : { cat: 0, dog: 0, label: null, top: [] },
-      ]);
+      let coco = { cat: 0, dog: 0, top: [] };
+      let mobile = { cat: 0, dog: 0, label: null, top: [] };
+      if (cocoModel) {
+        try { coco = await runCoco(cocoModel, target); inferenceOk++; }
+        catch (e) { debug.errors.push(`COCO判定${tag}: ` + e.message); }
+      }
+      if (mobileModel) {
+        try { mobile = await runMobileNet(mobileModel, target); inferenceOk++; }
+        catch (e) { debug.errors.push(`MobileNet判定${tag}: ` + e.message); }
+      }
+      // 推論のたびに実際のバックエンドを記録（切替が効いているかの証拠）
+      if (window.tf?.getBackend) debug.backend = window.tf.getBackend();
       return { coco, mobile };
     };
 
-    const first = await runBoth(img, "");
+    const first = await runBoth(input, "");
     let scores = {
       cocoCat: first.coco.cat, cocoDog: first.coco.dog,
       mobileCat: first.mobile.cat, mobileDog: first.mobile.dog,
@@ -219,7 +293,8 @@ async function checkCatBrowser(blob) {
     // 通らなかった場合だけ、中央クロップでもう一度見る（負荷は失敗時のみ）
     if (!decision.isCat && !decision.dogDominant) {
       try {
-        const crop = centerCrop(img);
+        const crop = centerCrop(input);
+        debug.cropSize = `${crop.width}x${crop.height}`;
         const second = await runBoth(crop, "(クロップ)");
         debug.crop = {
           cocoCat: second.coco.cat, cocoDog: second.coco.dog,
