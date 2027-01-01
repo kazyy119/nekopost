@@ -221,8 +221,9 @@ nav.bottom .nav-ico{font-size:20px; line-height:1}
 </div>
 <div class="toast" id="toast"></div>
 
-<!-- TensorFlow.js + MobileNet（ブラウザ内猫判定用。APIキー不要） -->
+<!-- TensorFlow.js + COCO-SSD（主判定）+ MobileNet（補助判定）。ブラウザ内猫判定用、APIキー不要 -->
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
 <script type="module" src="./js/app.js"></script>
 </body>

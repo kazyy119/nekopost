@@ -102,9 +102,9 @@ Authentication →「設定」→「承認済みドメイン」に、公開先�
 
 | | ブラウザ内判定（デフォルト） | Cloud Functions + Gemini |
 |---|---|---|
-| 方式 | TensorFlow.js MobileNet を端末内で実行。ImageNet の猫カテゴリ（tabby / tiger cat / Persian cat / Siamese cat / Egyptian cat / cougar / lynx）の確率合計が閾値（35%）以上で「猫」 | 写真を Cloud Functions に送り、Gemini API が判定。イラスト・ぬいぐるみ・画面越しの猫も弾ける |
+| 方式 | 端末内で二段判定。主判定は COCO-SSD の物体検出（'cat' スコア30%以上で「猫」）、補助は MobileNet の ImageNet 猫カテゴリ（tabby / tiger cat / Persian cat / Siamese cat / Egyptian cat / cougar / lynx）確率合計15%以上。どちらかで通過。通らなければ中央クロップでもう一度判定。犬が強く検出され猫を大きく上回る場合はブロック | 写真を Cloud Functions に送り、Gemini API が判定。イラスト・ぬいぐるみ・画面越しの猫も弾ける |
 | 費用 | 無料（Spark プランのまま） | **Blaze プラン必須**＋ Gemini API の利用料 |
-| 精度 | 犬や風景はほぼ確実に弾ける。猫のアップや後ろ姿は曖昧判定になることがある | 高い。毛色などの説明も返せる |
+| 精度 | 長毛猫など分類が寄りやすい写真も物体検出で拾える。犬や風景は弾ける | 高い。毛色などの説明も返せる |
 | キー管理 | キー自体が存在しない | キーは Secret Manager にのみ保存。クライアントには置かない |
 
 Gemini 判定に切り替える場合:
@@ -203,4 +203,3 @@ firestore.rules         … Firestore セキュリティルール
 functions/              … Cloud Functions 雛形（Gemini 猫判定・任意）
 firebase.json           … Firebase CLI 用設定
 ```
-
