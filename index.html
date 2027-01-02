@@ -50,7 +50,7 @@ header{
   width:40px; height:40px; border-radius:50%; display:grid; place-items:center;
   background:var(--surface); border:1px solid var(--border); font-size:18px;
 }
-main{flex:1; padding:12px 12px 96px}
+main{flex:1; padding:12px 12px calc(176px + env(safe-area-inset-bottom))} /* FAB(下92px+高さ60px)と重ならない余白 */
 nav.bottom{
   position:fixed; bottom:0; left:50%; transform:translateX(-50%);
   width:min(600px,100%); z-index:20; background:var(--surface);
@@ -64,7 +64,7 @@ nav.bottom button{
 nav.bottom button.active{color:var(--coral-dark); background:var(--accent-soft); font-weight:700}
 nav.bottom .nav-ico{font-size:20px; line-height:1}
 #fab{
-  position:fixed; right:max(16px, calc(50% - 284px)); bottom:92px; z-index:21;
+  position:fixed; right:max(16px, calc(50% - 284px)); bottom:calc(92px + env(safe-area-inset-bottom)); z-index:21;
   width:60px; height:60px; border-radius:50%; background:var(--coral); color:#fff;
   font-size:26px; box-shadow:0 6px 18px rgba(232,93,61,.45); display:grid; place-items:center;
 }
